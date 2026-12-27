@@ -1,0 +1,13 @@
+{
+  "name": "breakpoint-sentinel",
+  "version": "1.0.0",
+  "description": "API Schema Drift & Webhook Reliability Sentinel for SaaS Founders and Autonomous Agents",
+  "main": "src/worker.js",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": ["api", "webhook", "schema-drift", "sentinel", "deadman-switch", "saas"],
+  "author": "Devon & Breakpoint Team",
+  "license": "MIT"
+}
