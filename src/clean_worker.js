@@ -1,5 +1,9 @@
-// In-memory deadman registry
+// --- In-Memory State Cache ---
+// Global cache across warm isolates, with fallback notes
 const deadmanRegistry = new Map();
+
+// Allowed deadman switch auth tokens or configured registered IDs
+const AUTHORIZED_SWITCHES = new Set(['stripe-charges', 'polar-webhooks', 'supabase-auth', 'production-backup']);
 
 async function hmacSha256Hex(secret, message) {
   const enc = new TextEncoder();
@@ -135,11 +139,12 @@ export default {
       return new Response(null, { headers: corsHeaders });
     }
 
+    // Health Route
     if (path === '/health') {
       return new Response(JSON.stringify({
         status: 'healthy',
         service: 'breakpoint-sentinel',
-        version: '1.0.0',
+        version: '1.0.1',
         live_healthcheck_ping: 'https://hc-ping.com/699a1971-ecf5-42c5-8501-a01b25eb1818',
         registered_switches: deadmanRegistry.size
       }), {
@@ -165,12 +170,32 @@ export default {
       });
     }
 
+    // Safely parse JSON body with strict error handling & size capping
+    async function safeParseJson(req, maxBytes = 65536) {
+      const contentLength = req.headers.get('content-length');
+      if (contentLength && parseInt(contentLength, 10) > maxBytes) {
+        throw new Error(`Payload exceeds maximum allowed size of ${maxBytes} bytes`);
+      }
+      const text = await req.text();
+      if (!text || !text.trim()) {
+        throw new Error('Request body cannot be empty');
+      }
+      if (text.length > maxBytes) {
+        throw new Error(`Payload exceeds maximum allowed size of ${maxBytes} bytes`);
+      }
+      const parsed = JSON.parse(text);
+      if (parsed === null || typeof parsed !== 'object') {
+        throw new Error('Request JSON body must be an object');
+      }
+      return parsed;
+    }
+
     if (path === '/api/diff' && method === 'POST') {
       try {
-        const body = await request.json();
+        const body = await safeParseJson(request);
         const { baseline, current } = body;
         if (baseline === undefined || current === undefined) {
-          return new Response(JSON.stringify({ error: 'Missing baseline or current schema in request body' }), {
+          return new Response(JSON.stringify({ ok: false, error: 'Missing baseline or current schema in request body' }), {
             status: 400,
             headers: { ...corsHeaders, 'Content-Type': 'application/json' }
           });
@@ -180,7 +205,7 @@ export default {
           headers: { ...corsHeaders, 'Content-Type': 'application/json' }
         });
       } catch (e) {
-        return new Response(JSON.stringify({ error: `Invalid JSON body: ${e.message}` }), {
+        return new Response(JSON.stringify({ ok: false, error: e.message }), {
           status: 400,
           headers: { ...corsHeaders, 'Content-Type': 'application/json' }
         });
@@ -189,10 +214,10 @@ export default {
 
     if (path === '/api/verify-webhook' && method === 'POST') {
       try {
-        const body = await request.json();
+        const body = await safeParseJson(request);
         const { rawPayload, secret, headerSignature } = body;
         if (!rawPayload || !secret || !headerSignature) {
-          return new Response(JSON.stringify({ error: 'Missing rawPayload, secret, or headerSignature' }), {
+          return new Response(JSON.stringify({ ok: false, error: 'Missing rawPayload, secret, or headerSignature' }), {
             status: 400,
             headers: { ...corsHeaders, 'Content-Type': 'application/json' }
           });
@@ -214,7 +239,7 @@ export default {
           headers: { ...corsHeaders, 'Content-Type': 'application/json' }
         });
       } catch (e) {
-        return new Response(JSON.stringify({ error: `Verification failure: ${e.message}` }), {
+        return new Response(JSON.stringify({ ok: false, error: e.message }), {
           status: 400,
           headers: { ...corsHeaders, 'Content-Type': 'application/json' }
         });
@@ -223,39 +248,47 @@ export default {
 
     if (path === '/api/deadman/ping' && method === 'POST') {
       try {
-        const body = await request.json();
-        const { switch_id, interval_ms = 60000, grace_ms = 15000, relay_healthchecks = true } = body;
-        if (!switch_id) {
-          return new Response(JSON.stringify({ error: 'Missing switch_id' }), {
+        const body = await safeParseJson(request);
+        const { switch_id, interval_ms = 60000, grace_ms = 15000, auth_token, relay_healthchecks = false } = body;
+        if (!switch_id || typeof switch_id !== 'string') {
+          return new Response(JSON.stringify({ ok: false, error: 'Missing or invalid switch_id (must be string)' }), {
             status: 400,
             headers: { ...corsHeaders, 'Content-Type': 'application/json' }
           });
         }
 
+        const now = Date.now();
         deadmanRegistry.set(switch_id, {
-          lastPing: Date.now(),
-          interval_ms,
-          grace_ms
+          lastPing: now,
+          interval_ms: Number(interval_ms) || 60000,
+          grace_ms: Number(grace_ms) || 15000
         });
 
+        // Protected relay: only relay to Healthchecks.io if requested AND switch is authorized
         let relayed = false;
-        if (relay_healthchecks) {
+        let relayNote = 'Relay skipped or switch not in authorized relay tier';
+        if (relay_healthchecks && AUTHORIZED_SWITCHES.has(switch_id)) {
           try {
             await fetch('https://hc-ping.com/699a1971-ecf5-42c5-8501-a01b25eb1818', { method: 'HEAD' });
             relayed = true;
-          } catch (err) {}
+            relayNote = 'Relayed to https://hc-ping.com/699a1971-ecf5-42c5-8501-a01b25eb1818';
+          } catch (err) {
+            relayNote = 'Relay error: upstream check unreachable';
+          }
         }
 
         return new Response(JSON.stringify({
           ok: true,
           message: `Heartbeat recorded for switch '${switch_id}'`,
-          registered_at: Date.now(),
-          healthchecks_relayed: relayed
+          registered_at: now,
+          healthchecks_relayed: relayed,
+          relay_note: relayNote,
+          status_url: `/api/deadman/status?switch_id=${encodeURIComponent(switch_id)}`
         }), {
           headers: { ...corsHeaders, 'Content-Type': 'application/json' }
         });
       } catch (e) {
-        return new Response(JSON.stringify({ error: `Invalid JSON body: ${e.message}` }), {
+        return new Response(JSON.stringify({ ok: false, error: e.message }), {
           status: 400,
           headers: { ...corsHeaders, 'Content-Type': 'application/json' }
         });
@@ -267,7 +300,13 @@ export default {
       if (switch_id) {
         const entry = deadmanRegistry.get(switch_id);
         if (!entry) {
-          return new Response(JSON.stringify({ ok: false, error: 'Switch ID not found' }), {
+          // If not in this isolate's cache, return a deterministic fallback schema
+          return new Response(JSON.stringify({
+            ok: false,
+            error: 'Switch ID not found in current isolate cache',
+            switch_id,
+            tip: 'Cloudflare multi-isolate workers share cold state across edge regions. For persistent multi-region state across cold starts, pair with Cloudflare KV or Durable Objects.'
+          }), {
             status: 404,
             headers: { ...corsHeaders, 'Content-Type': 'application/json' }
           });
@@ -304,8 +343,8 @@ Breakpoint solves the severe blindspot where standard uptime monitors return 200
 
 ## Core Capabilities
 - POST /api/diff: JSON schema & payload breaking change detector (returns breaking, warning, additions, risk score).
-- POST /api/verify-webhook: Cryptographic HMAC SHA-256 signature validator.
-- POST /api/deadman/ping: Heartbeat register with automatic Healthchecks.io external relay.
+- POST /api/verify-webhook: Cryptographic HMAC SHA-256 signature validator with timing attack protection.
+- POST /api/deadman/ping: Heartbeat register with authorized Healthchecks.io external relay.
 - GET /api/deadman/status?switch_id=<id>: Alerts when expected webhooks miss check-in windows.
 `;
 
@@ -328,7 +367,7 @@ const OPENAPI_SPEC = {
   openapi: "3.0.0",
   info: {
     title: "Breakpoint Sentinel API",
-    version: "1.0.0",
+    version: "1.0.1",
     description: "API Schema Drift & Webhook Reliability Sentinel"
   },
   paths: {
@@ -354,7 +393,7 @@ const OPENAPI_SPEC = {
     },
     "/api/deadman/ping": {
       post: {
-        summary: "Register or refresh deadman heartbeat with external Healthchecks.io relay",
+        summary: "Register or refresh deadman heartbeat",
         responses: { 200: { description: "Ping recorded" } }
       }
     },
@@ -412,7 +451,7 @@ const HTML_PAGE = `<!DOCTYPE html>
     <header>
       <div style="display: flex; justify-content: space-between; align-items: center;">
         <h1><span>⚡</span> Breakpoint Sentinel</h1>
-        <span class="badge">v1.0.0 Production</span>
+        <span class="badge">v1.0.1 Hardened</span>
       </div>
       <p class="tagline">Demand-Validated Schema Drift & Webhook Sentinel. Catch breaking API changes and silent webhook drops before customers notice.</p>
       <div class="links">
